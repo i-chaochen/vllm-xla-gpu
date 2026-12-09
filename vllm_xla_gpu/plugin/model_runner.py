@@ -126,6 +126,10 @@ class JaxModelRunner:
         self._sample_fn: Any = None
         self._rng: Any = None
 
+        # `(key, spec, device arrays)` for the batch last sampled; see
+        # `_sampling_for`. None until the first step.
+        self._sample_arrays: tuple | None = None
+
         # Carries one step's logits from execute_model to sample_tokens.
         self._pending: PendingStep | None = None
 
@@ -458,21 +462,19 @@ class JaxModelRunner:
             )
 
         requests, shape = pending.requests, pending.shape
-        spec = sampling.from_params(
-            [self.requests[r.request_id].sampling_params for r in requests],
-            vocab_size=int(self.model_config.get_vocab_size()),
-        )
+        spec, spec_arrays = self._sampling_for(requests, shape)
 
         self._rng, step_rng = _next_rng(
             self._rng, all_greedy=spec.all_greedy, split=jax.random.split
         )
+        temperature, top_p, top_k = spec_arrays
         with jax.set_mesh(self.mesh):
             tokens = self._sample_fn(
                 step_rng,
                 pending.logits,
-                jnp.asarray(_pad(spec.temperature, shape.num_requests, 0.0)),
-                jnp.asarray(_pad(spec.top_p, shape.num_requests, 1.0)),
-                jnp.asarray(_pad(spec.top_k, shape.num_requests, 1)),
+                temperature,
+                top_p,
+                top_k,
                 all_greedy=spec.all_greedy,
                 # Static, so a batch that truncates nothing traces away the
                 # vocabulary ordering rather than running it on every step.
@@ -526,6 +528,37 @@ class JaxModelRunner:
             self.requests.pop(request_id, None)
             if self.tracker is not None:
                 self.tracker.retire(request_id)
+
+    def _sampling_for(self, requests, shape) -> tuple[Any, tuple]:
+        """The step's `SamplingSpec` and its padded device arrays.
+
+        Cached on the batch's request ids and the shape it pads onto. Sampling
+        parameters belong to a request and do not change while it is running,
+        so a decode run of hundreds of steps rebuilt and re-uploaded three
+        identical arrays on every one of them.
+
+        The upload is the smaller half of what that costs. The arrays are also
+        *inputs to a jitted call*, so fresh buffers every step give XLA a new
+        address to patch into its command buffer each time; holding them still
+        is what lets the buffer be reused rather than updated.
+        """
+        import jax.numpy as jnp
+
+        key = (tuple(r.request_id for r in requests), shape.num_requests)
+        if self._sample_arrays is not None and self._sample_arrays[0] == key:
+            return self._sample_arrays[1], self._sample_arrays[2]
+
+        spec = sampling.from_params(
+            [self.requests[r.request_id].sampling_params for r in requests],
+            vocab_size=int(self.model_config.get_vocab_size()),
+        )
+        arrays = (
+            jnp.asarray(_pad(spec.temperature, shape.num_requests, 0.0)),
+            jnp.asarray(_pad(spec.top_p, shape.num_requests, 1.0)),
+            jnp.asarray(_pad(spec.top_k, shape.num_requests, 1)),
+        )
+        self._sample_arrays = (key, spec, arrays)
+        return spec, arrays
 
     def _tokens_for(self, request: RequestPages) -> np.ndarray:
         return self.requests[request.request_id].slice(
