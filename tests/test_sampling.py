@@ -109,3 +109,157 @@ def test_a_tiny_top_p_still_leaves_one_token_to_draw():
     }
 
     assert drawn == {1}
+
+
+def _reference_keep(logits, top_p, top_k, vocab):
+    """Which tokens survive, written the obvious way: build the mask in sorted
+    order and scatter it back.
+
+    This is the shape the filters had before they were rewritten as a per-row
+    threshold, and it is deliberately the slow formulation -- its job is to be
+    transparently correct, so that `_thresholds` has something independent to
+    agree with rather than only agreeing with itself.
+    """
+    logits = np.asarray(logits, dtype=np.float64)
+    keep = np.ones(logits.shape, dtype=bool)
+    for row_index, row in enumerate(logits):
+        k = int(top_k[row_index])
+        if k < vocab:
+            kept = np.argsort(-row, kind="stable")[:k]
+            mask = np.zeros(vocab, dtype=bool)
+            mask[kept] = True
+            keep[row_index] &= mask
+
+        p = float(top_p[row_index])
+        if p < 1.0:
+            order = np.argsort(-row, kind="stable")
+            ordered = np.where(keep[row_index][order], row[order], -np.inf)
+            shifted = np.exp(ordered - ordered.max())
+            probability = shifted / shifted.sum()
+            take = np.cumsum(probability) - probability < p
+            take[0] = True
+            mask = np.zeros(vocab, dtype=bool)
+            mask[order] = take
+            keep[row_index] &= mask
+    return keep
+
+
+def _survivors(logits, spec, width=None):
+    """The mask `sample` would apply, read back off `_thresholds`."""
+    threshold = sampling._thresholds(
+        jnp.asarray(logits),
+        jnp.asarray(spec.top_p),
+        jnp.asarray(spec.top_k),
+        apply_k=spec.needs_top_k,
+        apply_p=spec.needs_top_p,
+        width=spec.filter_width if width is None else width,
+        vocab=spec.vocab_size,
+    )
+    return np.asarray(logits) >= np.asarray(threshold)
+
+
+@pytest.mark.parametrize("top_p, top_k", [
+    (1.0, 8), (0.9, 0), (0.9, 8), (0.3, 64), (0.99, 1), (1.0, 0),
+])
+def test_the_threshold_form_keeps_the_same_tokens_as_masking_in_sorted_order(top_p, top_k):
+    """The rewrite rests on `keep` being a prefix of the descending row, which
+    makes the kept set a value threshold and the inverse permutation
+    unnecessary. If that reasoning is wrong anywhere, it is wrong here.
+
+    Logits are drawn from a continuous distribution so no two tie: the two
+    formulations genuinely do differ on exact ties, and that difference is
+    documented rather than asserted away.
+    """
+    vocab = 128
+    logits = np.asarray(
+        np.random.default_rng(0).normal(size=(4, vocab)), dtype=np.float32)
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=top_p, top_k=top_k)] * 4, vocab_size=vocab)
+
+    assert np.array_equal(
+        _survivors(logits, spec),
+        _reference_keep(logits, spec.top_p, spec.top_k, vocab),
+    )
+
+
+def test_ordering_only_the_top_k_columns_keeps_the_same_tokens():
+    """Top-k never looks past column k, so the vocabulary need not be ordered.
+    The narrow path is the one serving traffic will take, and it has to admit
+    exactly what the full ordering would."""
+    vocab = 512
+    logits = np.asarray(
+        np.random.default_rng(1).normal(size=(3, vocab)), dtype=np.float32)
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.9, top_k=50)] * 3, vocab_size=vocab)
+
+    assert spec.filter_width == 64
+    assert np.array_equal(
+        _survivors(logits, spec),
+        _survivors(logits, spec, width=vocab),
+    )
+
+
+def test_a_row_that_does_not_truncate_by_k_forces_the_full_vocabulary():
+    """Narrowing is only sound when every row's nucleus is already bounded by
+    its k. One unbounded row and the slice would silently redefine top-p for
+    that row, which is a wrong answer rather than a slow one."""
+    vocab = 256
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.9, top_k=50),
+         Params(temperature=1.0, top_p=0.9, top_k=0)], vocab_size=vocab)
+
+    assert spec.needs_top_k and spec.needs_top_p
+    assert spec.filter_width == vocab
+
+
+def test_the_same_row_without_top_p_still_narrows():
+    """Without top-p there is nothing to normalise, so the unbounded row simply
+    gets a -inf threshold and the bounded one still narrows."""
+    vocab = 256
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_k=50), Params(temperature=1.0, top_k=0)],
+        vocab_size=vocab)
+
+    assert spec.filter_width == 64
+
+
+def test_filter_width_is_bucketed_so_a_drifting_k_does_not_recompile():
+    vocab = 4096
+    widths = {
+        k: sampling.from_params(
+            [Params(temperature=1.0, top_k=k)], vocab_size=vocab).filter_width
+        for k in (1, 16, 17, 40, 50, 64, 65)
+    }
+
+    assert widths == {1: 16, 16: 16, 17: 32, 40: 64, 50: 64, 64: 64, 65: 128}
+
+
+def test_a_batch_that_truncates_nothing_needs_neither_filter():
+    """`vllm bench latency` asks for exactly this, which is why three
+    vocabulary orderings per step went unnoticed for so long."""
+    spec = sampling.from_params(
+        [Params(temperature=1.0), Params(temperature=1.0)], vocab_size=128256)
+
+    assert not spec.needs_top_k
+    assert not spec.needs_top_p
+
+
+def test_narrowing_does_not_change_the_token_drawn():
+    """The filters feed a draw, and the draw is what callers see."""
+    vocab = 512
+    logits = jnp.asarray(
+        np.random.default_rng(2).normal(size=(2, vocab)), dtype=jnp.float32)
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.9, top_k=50)] * 2, vocab_size=vocab)
+    arrays = (jnp.asarray(spec.temperature), jnp.asarray(spec.top_p),
+              jnp.asarray(spec.top_k))
+
+    def draw(width):
+        return [
+            list(np.asarray(sampling.sample(
+                jax.random.key(seed), logits, arrays, False,
+                needs_top_k=True, needs_top_p=True, filter_width=width)))
+            for seed in range(8)
+        ]
+
+    assert draw(spec.filter_width) == draw(vocab)

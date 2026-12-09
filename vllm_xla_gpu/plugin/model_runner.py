@@ -326,9 +326,18 @@ class JaxModelRunner:
 
         import jax
 
-        @functools.partial(jax.jit, static_argnames=("all_greedy",))
-        def sample(rng, logits, temperature, top_p, top_k, *, all_greedy: bool):
-            return sampling.sample(rng, logits, (temperature, top_p, top_k), all_greedy)
+        @functools.partial(
+            jax.jit,
+            static_argnames=("all_greedy", "needs_top_k", "needs_top_p",
+                             "filter_width"),
+        )
+        def sample(rng, logits, temperature, top_p, top_k, *, all_greedy: bool,
+                   needs_top_k: bool, needs_top_p: bool, filter_width: int):
+            return sampling.sample(
+                rng, logits, (temperature, top_p, top_k), all_greedy,
+                needs_top_k=needs_top_k, needs_top_p=needs_top_p,
+                filter_width=filter_width,
+            )
 
         return sample
 
@@ -465,6 +474,13 @@ class JaxModelRunner:
                 jnp.asarray(_pad(spec.top_p, shape.num_requests, 1.0)),
                 jnp.asarray(_pad(spec.top_k, shape.num_requests, 1)),
                 all_greedy=spec.all_greedy,
+                # Static, so a batch that truncates nothing traces away the
+                # vocabulary ordering rather than running it on every step.
+                needs_top_k=spec.needs_top_k,
+                needs_top_p=spec.needs_top_p,
+                # Also static -- it is a shape. Bucketed to a power of two so a
+                # batch whose k varies does not recompile per value.
+                filter_width=spec.filter_width,
             )
 
         # The device_get is the step's only synchronisation point, so timing has
