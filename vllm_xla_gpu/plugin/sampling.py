@@ -35,6 +35,24 @@ class SamplingSpec:
     vocab_size: int = 0
 
     @property
+    def _stochastic(self) -> np.ndarray:
+        """Which rows the filters can reach.
+
+        A greedy row's token is its argmax whatever the filters leave behind,
+        so its `top_p` and `top_k` get no vote in the decisions below. vLLM
+        sends them anyway -- `SamplingParams` carries its defaults even when
+        temperature is zero -- and letting them count would turn the filters on
+        for a batch that cannot observe them.
+
+        The row is still filtered, and with a width chosen for other rows its
+        mask can come out wrong. `sample` discards it: a row at or below `_EPS`
+        takes the argmax branch. It cannot come out *empty*, which would be a
+        NaN draw rather than a discarded one, because a threshold read off the
+        row's own ordering always leaves the token it was read from.
+        """
+        return self.temperature > _EPS
+
+    @property
     def all_greedy(self) -> bool:
         """True when no row needs the stochastic path.
 
@@ -42,56 +60,58 @@ class SamplingSpec:
         program, and the common serving case of an all-greedy batch would
         otherwise pay for sorting the vocabulary.
         """
-        return bool(np.all(self.temperature <= _EPS))
+        return not bool(np.any(self._stochastic))
 
     @property
     def needs_top_k(self) -> bool:
-        """True when some row actually truncates the vocabulary.
+        """True when some stochastic row actually truncates the vocabulary.
 
         `from_params` spells "no truncation" as `top_k == vocab_size`, so a
         batch that asks for no truncation can skip the top-k bound entirely.
         """
-        return bool(self.vocab_size and np.any(self.top_k < self.vocab_size))
+        return bool(self.vocab_size and np.any(
+            (self.top_k < self.vocab_size) & self._stochastic))
 
     @property
     def needs_top_p(self) -> bool:
-        """True when some row actually truncates the tail.
+        """True when some stochastic row actually truncates the tail.
 
         `top_p >= 1.0` keeps everything, so the ordering is pure cost for a
         batch that does not ask for it -- and `vllm bench latency` defaults to
         exactly that case, which is how this went unnoticed.
         """
-        return bool(np.any(self.top_p < 1.0))
+        return bool(np.any((self.top_p < 1.0) & self._stochastic))
 
     @property
     def filter_width(self) -> int:
         """How many columns of each row's descending logits the filters need.
 
-        Both filters reduce to a per-row threshold (see `_thresholds`), and
-        top-k never looks past column `k`. So when the batch truncates, the
-        whole vocabulary need not be ordered -- a `lax.top_k` of this width
-        will do, and at a serving-typical k=50 that is 64 columns rather than
-        128k.
+        Top-k is a per-row threshold at the k-th largest logit, and never looks
+        past column `k`. So a top-k batch need not order the whole vocabulary:
+        a `lax.top_k` of this width will do, and at a serving-typical k=50 that
+        is 64 columns rather than 128k. The threshold it reads is the row's
+        true k-th largest for any width >= k, so narrowing cannot make one
+        row's result depend on another row's k.
 
-        Two cases force the full vocabulary back:
-
-        * no row truncates by k, so there is no bound to exploit;
-        * top-p is also applied while some row does *not* truncate by k. That
-          row's nucleus is defined over the whole distribution, and computing
-          it over a truncated slice would silently change which tokens it
-          admits. Narrowing is only safe when every row has a k that already
-          bounds its nucleus.
+        Top-p forces the full vocabulary back. Its nucleus normalises over the
+        candidate set top-k leaves, and that set is *not* bounded by k: top-k
+        keeps every logit equal to its threshold, so a tie there can push the
+        candidates past any narrower window. Dropping the overflow from the
+        softmax denominator inflates the remaining probabilities and cuts the
+        nucleus short -- at `top_k=2, top_p=0.1` over `[log 2] + [0.0] * 20`,
+        the top token's share goes from 2/22 to 2/17 and the nucleus from two
+        tokens to one. Since the width follows the batch's largest k, that
+        would also make a request's output depend on which requests share its
+        step.
 
         Rounded up to a power of two so a batch whose k drifts between steps
         reuses a trace instead of recompiling the sampler.
         """
         vocab = int(self.vocab_size)
-        truncating = self.top_k < vocab
-        if not self.needs_top_k:
+        if not self.needs_top_k or self.needs_top_p:
             return vocab
-        if self.needs_top_p and not bool(np.all(truncating)):
-            return vocab
-        largest = int(self.top_k[truncating].max())
+        bounded = (self.top_k < vocab) & self._stochastic
+        largest = int(self.top_k[bounded].max())
         return min(1 << max(4, (largest - 1).bit_length()), vocab)
 
 
@@ -129,7 +149,7 @@ def _descending(logits, width: int):
     `lax.top_k` when the slice is narrower than the vocabulary, a sort when it
     is not. The sort is of values alone: `argsort` would carry an index column
     through the same comparisons for no gain here, because what the filters
-    need from the ordering is a *value* threshold, not a permutation.
+    need from the ordering is a cutoff value and a count, not a permutation.
     """
     import jax.lax
     import jax.numpy as jnp
@@ -139,37 +159,50 @@ def _descending(logits, width: int):
     return jax.lax.top_k(logits, width)[0]
 
 
-def _thresholds(logits, top_p, top_k, *, apply_k: bool, apply_p: bool,
-                width: int, vocab: int):
-    """The lowest logit each row keeps, as `[rows, 1]`.
+def _keep(logits, top_p, top_k, *, apply_k: bool, apply_p: bool,
+          width: int, vocab: int):
+    """Which tokens each row keeps, as a `[rows, vocab]` mask.
 
-    Both filters are expressible this way, which is what lets them share one
-    ordering. Top-k obviously so. Top-p because `keep` below is necessarily a
-    *prefix* of the descending row -- cumulative mass only grows -- so the set
-    it admits is exactly the logits at or above the last kept one. Writing it
-    as a threshold rather than a mask is what removes the inverse permutation
-    an earlier implementation needed to undo its own sort, taking the filters
-    from three orderings of `[rows, vocab]` to one.
+    Both filters read one ordering, which is what this is for: an earlier
+    implementation ordered `[rows, vocab]` three times, twice of them to build
+    a permutation and then invert it.
 
-    A row that asks for no truncation gets `-inf`, which keeps everything.
+    Top-k is a value threshold at the k-th largest logit, so every logit equal
+    to it survives and a row can retain more than k candidates. That is vLLM's
+    torch sampler's behaviour too.
 
-    Ties at the threshold are kept, so a row whose k-th and (k+1)-th logits are
-    bit-identical can retain more than k candidates. vLLM's torch sampler
-    breaks such ties by vocabulary position instead. The divergence needs
-    exactly equal logits to show up at all, and leaving a coin-flip to the
-    sampler rather than to tensor layout is the more defensible of the two.
+    Top-p is a *prefix* of the descending row, since cumulative mass only
+    grows. Reading off the prefix's last value and reusing it as a threshold
+    would be cheaper, but it would admit every tie at the cutoff rather than
+    only as many as the nucleus has room for -- a different distribution, and
+    not the one this sampler had before. So the prefix *length* comes back
+    instead: everything above the cutoff value, plus as many logits equal to it
+    as the length still allows, lowest vocabulary index first. vLLM's Triton
+    sampler breaks the tie the same way; its torch sampler leaves it to
+    whatever order `sort` happened to return.
+
+    A row that asks for no truncation keeps everything.
+
+    Only `width` columns are ordered, which `SamplingSpec.filter_width` sizes.
+    Top-p needs all of them: see that property for why its candidate set is not
+    bounded by k.
     """
     import jax.nn
     import jax.numpy as jnp
 
+    if apply_p and width < vocab:
+        raise ValueError(
+            f"top-p normalises over the whole candidate set, which top-k ties "
+            f"can push past a narrowed ordering; got width {width} of {vocab}")
+
     ordered = _descending(logits, width)
-    threshold = jnp.full((logits.shape[0], 1), -jnp.inf, dtype=ordered.dtype)
+    keep = jnp.ones(logits.shape, dtype=bool)
 
     if apply_k:
         index = jnp.clip(top_k, 1, width) - 1
         bound = jnp.take_along_axis(ordered, index[:, None], axis=-1)
         bound = jnp.where((top_k < vocab)[:, None], bound, -jnp.inf)
-        threshold = jnp.maximum(threshold, bound)
+        keep = logits >= bound
         # Top-p runs on the distribution top-k leaves behind, so drop the tail
         # here as well rather than normalising over tokens k already rejected.
         ordered = jnp.where(ordered < bound, -jnp.inf, ordered)
@@ -180,14 +213,20 @@ def _thresholds(logits, top_p, top_k, *, apply_k: bool, apply_p: bool,
         # threshold, which is the same as keeping the first token to cross it.
         # Pinning column zero guarantees a survivor even when the top token
         # alone already exceeds top_p.
-        keep = jnp.cumsum(probability, axis=-1) - probability < top_p[:, None]
-        keep = keep.at[:, 0].set(True)
-        index = jnp.sum(keep, axis=-1) - 1
-        bound = jnp.take_along_axis(ordered, index[:, None], axis=-1)
-        bound = jnp.where((top_p < 1.0)[:, None], bound, -jnp.inf)
-        threshold = jnp.maximum(threshold, bound)
+        prefix = jnp.cumsum(probability, axis=-1) - probability < top_p[:, None]
+        prefix = prefix.at[:, 0].set(True)
+        length = jnp.sum(prefix, axis=-1, keepdims=True)
+        cutoff = jnp.take_along_axis(ordered, length - 1, axis=-1)
+        # Everything above the cutoff is in; the cutoff's own ties fill what is
+        # left of the prefix, in vocabulary order. `rank` is a token's position
+        # among its equals, so the comparison takes the lowest indices first.
+        above = jnp.sum(logits > cutoff, axis=-1, keepdims=True)
+        rank = jnp.cumsum(logits == cutoff, axis=-1, dtype=jnp.int32)
+        tied = (logits == cutoff) & (rank <= length - above)
+        nucleus = (logits > cutoff) | tied | (top_p >= 1.0)[:, None]
+        keep = jnp.logical_and(keep, nucleus)
 
-    return threshold
+    return keep
 
 
 def sample(rng, logits, spec_arrays, all_greedy: bool,
@@ -209,6 +248,10 @@ def sample(rng, logits, spec_arrays, all_greedy: bool,
 
     Returns:
       int32 `[num_rows]`.
+
+    Raises:
+      ValueError: if `filter_width` narrows the ordering while top-p is on,
+        which `_keep` cannot answer correctly.
     """
     import jax.numpy as jnp
     import jax.random
@@ -225,16 +268,16 @@ def sample(rng, logits, spec_arrays, all_greedy: bool,
     safe = jnp.where(temperature > _EPS, temperature, 1.0)
     scaled = logits / safe[:, None]
     if needs_top_k or needs_top_p:
-        # One ordering serves both filters, and one comparison applies them.
+        # One ordering serves both filters.
         scaled = jnp.where(
-            scaled < _thresholds(
+            _keep(
                 scaled, top_p, top_k,
                 apply_k=needs_top_k, apply_p=needs_top_p,
                 width=filter_width or logits.shape[-1],
                 vocab=logits.shape[-1],
             ),
-            -jnp.inf,
             scaled,
+            -jnp.inf,
         )
 
     drawn = jax.random.categorical(rng, scaled, axis=-1).astype(jnp.int32)

@@ -112,28 +112,37 @@ def test_a_tiny_top_p_still_leaves_one_token_to_draw():
 
 
 def _reference_keep(logits, top_p, top_k, vocab):
-    """Which tokens survive, written the obvious way: build the mask in sorted
-    order and scatter it back.
+    """Which tokens survive, written the obvious way: one row at a time, with
+    the mask built in sorted order and scattered back.
 
-    This is the shape the filters had before they were rewritten as a per-row
-    threshold, and it is deliberately the slow formulation -- its job is to be
-    transparently correct, so that `_thresholds` has something independent to
-    agree with rather than only agreeing with itself.
+    This is vLLM's torch sampler spelled out. Top-k thresholds on the k-th
+    largest logit, so ties at it all survive. Top-p masks by *position* in the
+    sorted row, so ties at its cutoff survive only while the prefix has room --
+    and the order among equals is the vocabulary's, which is what `_keep`
+    promises and what vLLM's Triton sampler does.
+
+    Deliberately the slow formulation: its job is to be transparently correct,
+    so that `_keep` has something independent to agree with rather than only
+    agreeing with itself.
+
+    The nucleus is accumulated in float32, as the sampler accumulates it. In
+    float64 the two disagree wherever the cutoff lands on a representable
+    boundary -- ten equally likely candidates at `top_p=0.3` put the exclusive
+    mass at exactly 0.3, which float32 rounds onto the threshold and float64
+    just above it. Production is float32, so float32 is the answer to check.
     """
-    logits = np.asarray(logits, dtype=np.float64)
+    logits = np.asarray(logits, dtype=np.float32)
     keep = np.ones(logits.shape, dtype=bool)
     for row_index, row in enumerate(logits):
         k = int(top_k[row_index])
         if k < vocab:
-            kept = np.argsort(-row, kind="stable")[:k]
-            mask = np.zeros(vocab, dtype=bool)
-            mask[kept] = True
-            keep[row_index] &= mask
+            keep[row_index] &= row >= np.sort(row)[::-1][k - 1]
 
         p = float(top_p[row_index])
         if p < 1.0:
-            order = np.argsort(-row, kind="stable")
-            ordered = np.where(keep[row_index][order], row[order], -np.inf)
+            alive = np.where(keep[row_index], row, -np.inf)
+            order = np.argsort(-alive, kind="stable")
+            ordered = alive[order]
             shifted = np.exp(ordered - ordered.max())
             probability = shifted / shifted.sum()
             take = np.cumsum(probability) - probability < p
@@ -145,8 +154,8 @@ def _reference_keep(logits, top_p, top_k, vocab):
 
 
 def _survivors(logits, spec, width=None):
-    """The mask `sample` would apply, read back off `_thresholds`."""
-    threshold = sampling._thresholds(
+    """The mask `sample` would apply, read back off `_keep`."""
+    return np.asarray(sampling._keep(
         jnp.asarray(logits),
         jnp.asarray(spec.top_p),
         jnp.asarray(spec.top_k),
@@ -154,27 +163,28 @@ def _survivors(logits, spec, width=None):
         apply_p=spec.needs_top_p,
         width=spec.filter_width if width is None else width,
         vocab=spec.vocab_size,
-    )
-    return np.asarray(logits) >= np.asarray(threshold)
+    ))
 
 
 @pytest.mark.parametrize("top_p, top_k", [
-    (1.0, 8), (0.9, 0), (0.9, 8), (0.3, 64), (0.99, 1), (1.0, 0),
+    (1.0, 8), (0.87, 0), (0.87, 8), (0.34, 64), (0.993, 1), (1.0, 0),
 ])
-def test_the_threshold_form_keeps_the_same_tokens_as_masking_in_sorted_order(top_p, top_k):
-    """The rewrite rests on `keep` being a prefix of the descending row, which
-    makes the kept set a value threshold and the inverse permutation
-    unnecessary. If that reasoning is wrong anywhere, it is wrong here.
+@pytest.mark.parametrize("spread", [1.0, 0.1, 0.0])
+def test_the_filters_keep_the_same_tokens_as_masking_in_sorted_order(top_p, top_k, spread):
+    """The one ordering has to admit exactly what the three did.
 
-    Logits are drawn from a continuous distribution so no two tie: the two
-    formulations genuinely do differ on exact ties, and that difference is
-    documented rather than asserted away.
+    `spread` rounds the logits progressively harder, so the last case is
+    integer-valued over 128 columns and every row is mostly ties. That is the
+    case the threshold form used to get wrong, so it is the case worth
+    parametrising rather than a continuous draw where no two logits are equal.
     """
     vocab = 128
-    logits = np.asarray(
-        np.random.default_rng(0).normal(size=(4, vocab)), dtype=np.float32)
+    rows = 4
+    draw = np.random.default_rng(0).normal(size=(rows, vocab))
+    logits = np.asarray(np.round(draw, 1) if spread == 0.1 else
+                        np.round(draw) if spread == 0.0 else draw, dtype=np.float32)
     spec = sampling.from_params(
-        [Params(temperature=1.0, top_p=top_p, top_k=top_k)] * 4, vocab_size=vocab)
+        [Params(temperature=1.0, top_p=top_p, top_k=top_k)] * rows, vocab_size=vocab)
 
     assert np.array_equal(
         _survivors(logits, spec),
@@ -182,39 +192,80 @@ def test_the_threshold_form_keeps_the_same_tokens_as_masking_in_sorted_order(top
     )
 
 
-def test_ordering_only_the_top_k_columns_keeps_the_same_tokens():
-    """Top-k never looks past column k, so the vocabulary need not be ordered.
-    The narrow path is the one serving traffic will take, and it has to admit
-    exactly what the full ordering would."""
-    vocab = 512
-    logits = np.asarray(
-        np.random.default_rng(1).normal(size=(3, vocab)), dtype=np.float32)
+def test_top_k_keeps_every_logit_equal_to_its_threshold():
+    """vLLM thresholds on the k-th largest rather than counting off k tokens,
+    so a tie at the threshold keeps more than k. Pinned because the rewrite
+    could plausibly have counted instead."""
+    vocab = 8
+    logits = np.asarray([[5.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
     spec = sampling.from_params(
-        [Params(temperature=1.0, top_p=0.9, top_k=50)] * 3, vocab_size=vocab)
+        [Params(temperature=1.0, top_k=2)], vocab_size=vocab)
 
-    assert spec.filter_width == 64
+    assert list(_survivors(logits, spec)[0]) == [True] + [True] * 3 + [False] * 4
+
+
+def test_top_p_takes_ties_at_its_cutoff_in_vocabulary_order():
+    """Where top-k keeps every tie, top-p takes only as many as its prefix has
+    room for -- the distinction this sampler had before the rewrite, and the
+    one vLLM's torch path draws. Four equal logits, a nucleus with room for
+    two: the two lowest vocabulary indices."""
+    vocab = 4
+    logits = np.asarray([[0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.5)], vocab_size=vocab)
+
+    assert list(_survivors(logits, spec)[0]) == [True, True, False, False]
+
+
+def test_a_top_k_tie_wider_than_the_narrowed_window_forces_the_full_vocabulary():
+    """The regression this guards: top-k keeps every logit equal to its
+    threshold, so its candidate set is *not* bounded by k. Ordering only
+    max(k) columns dropped the overflow from top-p's softmax denominator,
+    inflating what was left and cutting the nucleus short -- here to a single
+    token where the whole distribution admits two.
+
+    Width also followed the batch's largest k, so the row's own result moved
+    with whoever shared its step.
+    """
+    vocab = 32
+    logits = np.asarray(
+        [[np.log(2.0)] + [0.0] * 20 + [-10.0] * 11], dtype=np.float32)
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.1, top_k=2)], vocab_size=vocab)
+
+    assert spec.filter_width == vocab
+    assert list(np.flatnonzero(_survivors(logits, spec)[0])) == [0, 1]
     assert np.array_equal(
         _survivors(logits, spec),
-        _survivors(logits, spec, width=vocab),
+        _reference_keep(logits, spec.top_p, spec.top_k, vocab),
     )
 
 
-def test_a_row_that_does_not_truncate_by_k_forces_the_full_vocabulary():
-    """Narrowing is only sound when every row's nucleus is already bounded by
-    its k. One unbounded row and the slice would silently redefine top-p for
-    that row, which is a wrong answer rather than a slow one."""
+def test_narrowing_the_ordering_under_top_p_is_refused_outright():
+    """`filter_width` never asks for it, so this is the backstop: a caller
+    passing a width by hand gets an error rather than a different
+    distribution."""
+    spec = sampling.from_params(
+        [Params(temperature=1.0, top_p=0.9, top_k=8)], vocab_size=64)
+
+    with pytest.raises(ValueError, match="whole candidate set"):
+        _survivors(np.zeros((1, 64), dtype=np.float32), spec, width=16)
+
+
+def test_any_top_p_in_the_batch_forces_the_full_vocabulary():
     vocab = 256
     spec = sampling.from_params(
-        [Params(temperature=1.0, top_p=0.9, top_k=50),
-         Params(temperature=1.0, top_p=0.9, top_k=0)], vocab_size=vocab)
+        [Params(temperature=1.0, top_k=50),
+         Params(temperature=1.0, top_p=0.9, top_k=50)], vocab_size=vocab)
 
     assert spec.needs_top_k and spec.needs_top_p
     assert spec.filter_width == vocab
 
 
-def test_the_same_row_without_top_p_still_narrows():
-    """Without top-p there is nothing to normalise, so the unbounded row simply
-    gets a -inf threshold and the bounded one still narrows."""
+def test_a_row_without_a_k_bound_does_not_stop_the_others_narrowing():
+    """Top-k alone is a threshold at the row's own k-th largest, which any
+    width >= k reads correctly. So the unbounded row simply gets no bound, and
+    one row's k cannot move another row's result."""
     vocab = 256
     spec = sampling.from_params(
         [Params(temperature=1.0, top_k=50), Params(temperature=1.0, top_k=0)],
@@ -244,13 +295,38 @@ def test_a_batch_that_truncates_nothing_needs_neither_filter():
     assert not spec.needs_top_p
 
 
+def test_a_greedy_row_does_not_switch_the_filters_on():
+    """vLLM sends `SamplingParams` defaults with a greedy request, and a client
+    that sets top_k alongside temperature=0 gets them honoured. The row's token
+    is its argmax either way, so letting it vote would buy the whole batch an
+    ordering nothing can observe."""
+    vocab = 128256
+    spec = sampling.from_params(
+        [Params(top_p=0.9, top_k=50), Params(temperature=1.0)], vocab_size=vocab)
+
+    assert not spec.all_greedy
+    assert not spec.needs_top_k
+    assert not spec.needs_top_p
+    assert spec.filter_width == vocab
+
+
+def test_a_greedy_row_does_not_widen_the_ordering_either():
+    """Same reasoning for the width: the greedy row's k=4000 would otherwise
+    order 4096 columns on the stochastic row's behalf."""
+    vocab = 128256
+    spec = sampling.from_params(
+        [Params(top_k=4000), Params(temperature=1.0, top_k=50)], vocab_size=vocab)
+
+    assert spec.filter_width == 64
+
+
 def test_narrowing_does_not_change_the_token_drawn():
     """The filters feed a draw, and the draw is what callers see."""
     vocab = 512
     logits = jnp.asarray(
         np.random.default_rng(2).normal(size=(2, vocab)), dtype=jnp.float32)
     spec = sampling.from_params(
-        [Params(temperature=1.0, top_p=0.9, top_k=50)] * 2, vocab_size=vocab)
+        [Params(temperature=1.0, top_k=50)] * 2, vocab_size=vocab)
     arrays = (jnp.asarray(spec.temperature), jnp.asarray(spec.top_p),
               jnp.asarray(spec.top_k))
 
@@ -258,8 +334,40 @@ def test_narrowing_does_not_change_the_token_drawn():
         return [
             list(np.asarray(sampling.sample(
                 jax.random.key(seed), logits, arrays, False,
-                needs_top_k=True, needs_top_p=True, filter_width=width)))
+                needs_top_k=True, needs_top_p=False, filter_width=width)))
             for seed in range(8)
         ]
 
+    assert spec.filter_width == 64
     assert draw(spec.filter_width) == draw(vocab)
+
+
+def test_the_filters_cannot_compile_more_than_eighteen_variants():
+    """The static arguments partition the trace at compile time, so each
+    distinct tuple is a compiled variant -- multiplied by the batch shapes
+    `StepShapePlanner` already buckets. That cost lands on tail latency rather
+    than on throughput, so it wants a bound rather than a comment.
+
+    Bucketing the width is what bounds it: unbucketed it would be one variant
+    per `k` a client ever sends. Top-p collapses the width to the vocabulary,
+    so the thirteen narrow buckets are reachable only by a batch that filters
+    on k alone.
+    """
+    vocab = 128256
+    edges = [1, vocab - 1, vocab] + [k for exponent in range(4, 18)
+                          for k in ((1 << exponent) - 1, 1 << exponent)
+                          if k < vocab]
+    keys = set()
+    for temperature in (0.0, 1.0):
+        for top_p in (1.0, 0.9):
+            for k in edges:
+                spec = sampling.from_params(
+                    [Params(temperature=temperature, top_p=top_p, top_k=k)],
+                    vocab_size=vocab)
+                keys.add((spec.all_greedy, spec.needs_top_k, spec.needs_top_p,
+                          spec.filter_width))
+
+    assert len(keys) == 18
+    narrow = sorted(width for _, needs_k, needs_p, width in keys
+                    if needs_k and not needs_p)
+    assert narrow == [1 << exponent for exponent in range(4, 17)] + [vocab]
